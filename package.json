@@ -1,0 +1,12 @@
+{
+  "name": "ng-oilgas-tax-intelligence",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Nigeria Oil & Gas Tax Intelligence: subscriptions, tiered briefs and admin console",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  }
+}
