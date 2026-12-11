@@ -66,7 +66,7 @@ async function renderHome() {
   view.innerHTML = `
     <section class="hero">
       <div class="eyebrow">NIGERIA OIL &amp; GAS TAX INTELLIGENCE</div>
-      <h1>The technical briefing for teams operating under Nigeria's PSC &amp; PPT regime.</h1>
+      <h1>The technical briefing for teams operating in the Nigerian oil and gas industry.</h1>
       <p class="lede">What changed, what it means for your numbers, and what the tax authority is likely to flag next — delivered as clear, written analysis.</p>
     </section>
     <section class="section">
