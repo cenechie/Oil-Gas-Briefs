@@ -1,12 +1,12 @@
 // Nigeria Oil & Gas Tax Intelligence — web app server.
-// Zero dependencies: Node's built-in http, crypto and sqlite modules.
+// Data lives in Postgres (see db.js).
 import http from 'node:http';
-import { readFile, mkdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { openDatabase } from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -39,47 +39,11 @@ const TIER = Object.fromEntries(TIERS.map(t => [t.id, t]));
 const MRR_GOAL = 10_000_000;
 
 // ---------- Database ----------
-await mkdir(DATA_DIR, { recursive: true });
-const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS subscribers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    company TEXT NOT NULL,
-    tier TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    activated_at TEXT
-  );
-  CREATE TABLE IF NOT EXISTS briefs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    tier TEXT NOT NULL,
-    body TEXT NOT NULL,
-    published INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,              -- 'admin' | 'subscriber'
-    subscriber_id INTEGER REFERENCES subscribers(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
-  );
-`);
-
-if (db.prepare('SELECT COUNT(*) AS n FROM briefs').get().n === 0) {
-  db.prepare('INSERT INTO briefs (title, tier, body, published, created_at) VALUES (?,?,?,1,?)').run(
-    'Cost Recovery Disputes Under the Nigeria Tax Act',
-    'individual',
-    "Cost recovery has always been the most contested line item in a Production Sharing Contract. Two developments this year sharpen that friction: the consolidation of Nigeria's tax framework under the Nigeria Tax Act, and NUPRC's move to tie cost benchmarks directly to tax credits under the Upstream Petroleum Operations (Cost Efficiency Incentives) Order.\n\nWatch: stabilization clauses in existing PSCs, consistency between cost-recovery filings and CEI claims, and the unresolved NUPRC/NMDPRA jurisdictional boundary on midstream-adjacent facilities.\n\nNUPRC's Alternative Dispute Resolution Centre is increasingly the first stop for these disputes rather than a last resort — align escalation protocols accordingly.",
-    new Date().toISOString()
-  );
-}
-db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+const db = await openDatabase({ dataDir: DATA_DIR });
+console.log(`Database: ${db.kind}`);
+const one = async (sql, p) => (await db.query(sql, p)).rows[0] || null;
+const all = async (sql, p) => (await db.query(sql, p)).rows;
+const run = async (sql, p) => (await db.query(sql, p)).count;
 
 // ---------- Crypto helpers ----------
 function hashPassword(pw) {
@@ -104,23 +68,21 @@ const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 // ---------- Sessions ----------
 const COOKIE = { admin: 'ogti_admin', subscriber: 'ogti_sub' };
 
-function createSession(res, kind, subscriberId = null) {
+async function createSession(res, kind, subscriberId = null) {
   const token = crypto.randomBytes(32).toString('base64url');
   const expires = Date.now() + SESSION_DAYS * 864e5;
-  db.prepare('INSERT INTO sessions (token_hash, kind, subscriber_id, expires_at) VALUES (?,?,?,?)')
-    .run(sha256(token), kind, subscriberId, expires);
+  await run('INSERT INTO sessions (token_hash, kind, subscriber_id, expires_at) VALUES ($1,$2,$3,$4)',
+    [sha256(token), kind, subscriberId, expires]);
   appendCookie(res, `${COOKIE[kind]}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${IS_PROD ? '; Secure' : ''}`);
 }
-function readSession(req, kind) {
+async function readSession(req, kind) {
   const token = parseCookies(req)[COOKIE[kind]];
   if (!token) return null;
-  const row = db.prepare('SELECT * FROM sessions WHERE token_hash = ? AND kind = ?').get(sha256(token), kind);
-  if (!row || row.expires_at < Date.now()) return null;
-  return row;
+  return one('SELECT * FROM sessions WHERE token_hash = $1 AND kind = $2 AND expires_at > $3', [sha256(token), kind, Date.now()]);
 }
-function destroySession(req, res, kind) {
+async function destroySession(req, res, kind) {
   const token = parseCookies(req)[COOKIE[kind]];
-  if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+  if (token) await run('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
   appendCookie(res, `${COOKIE[kind]}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
 }
 function parseCookies(req) {
@@ -192,13 +154,13 @@ function teaserBrief(b) {
   const first = b.body.split(/\n\s*\n/)[0];
   return { id: b.id, title: b.title, tier: b.tier, excerpt: first.length > 320 ? first.slice(0, 317).trimEnd() + '…' : first, createdAt: b.created_at };
 }
-function requireAdmin(req) {
-  if (!readSession(req, 'admin')) throw new HttpError(401, 'Admin sign-in required.');
+async function requireAdmin(req) {
+  if (!(await readSession(req, 'admin'))) throw new HttpError(401, 'Admin sign-in required.');
 }
-function currentSubscriber(req) {
-  const sess = readSession(req, 'subscriber');
+async function currentSubscriber(req) {
+  const sess = await readSession(req, 'subscriber');
   if (!sess) return null;
-  return db.prepare('SELECT * FROM subscribers WHERE id = ?').get(sess.subscriber_id) || null;
+  return one('SELECT * FROM subscribers WHERE id = $1', [sess.subscriber_id]);
 }
 
 // ---------- API routes ----------
@@ -211,7 +173,7 @@ async function api(req, res, url) {
   }
 
   if (m === 'GET' && pathname === '/api/briefs/latest') {
-    const rows = db.prepare('SELECT * FROM briefs WHERE published = 1 ORDER BY created_at DESC, id DESC LIMIT 3').all();
+    const rows = await all('SELECT * FROM briefs WHERE published ORDER BY created_at DESC, id DESC LIMIT 3');
     return send(res, 200, { briefs: rows.map(teaserBrief) });
   }
 
@@ -225,42 +187,40 @@ async function api(req, res, url) {
     if (!tier) throw new HttpError(400, 'Choose a tier.');
     const password = typeof b.password === 'string' ? b.password : '';
     if (password.length < 8) throw new HttpError(400, 'Password must be at least 8 characters.');
-    if (db.prepare('SELECT 1 FROM subscribers WHERE email = ?').get(email)) {
-      throw new HttpError(409, 'A request already exists for this email. Sign in to the portal instead.');
-    }
-    const r = db.prepare('INSERT INTO subscribers (name, email, company, tier, status, password_hash, created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(name, email, company, tier, 'pending', hashPassword(password), new Date().toISOString());
-    createSession(res, 'subscriber', Number(r.lastInsertRowid));
+    const row = await one(`INSERT INTO subscribers (name, email, company, tier, status, password_hash)
+                           VALUES ($1,$2,$3,$4,'pending',$5) ON CONFLICT (email) DO NOTHING RETURNING id`,
+      [name, email, company, tier, hashPassword(password)]);
+    if (!row) throw new HttpError(409, 'An account already exists for this email. Sign in instead.');
+    await createSession(res, 'subscriber', row.id);
     return send(res, 201, { ok: true, email });
   }
 
   if (m === 'POST' && pathname === '/api/login') {
     if (throttled(req, 'sub')) throw new HttpError(429, 'Too many attempts. Try again in 15 minutes.');
     const b = await readJson(req);
-    const sub = db.prepare('SELECT * FROM subscribers WHERE email = ?').get(String(b.email || '').trim().toLowerCase());
+    const sub = await one('SELECT * FROM subscribers WHERE email = $1', [String(b.email || '').trim().toLowerCase()]);
     if (!sub || !verifyPassword(String(b.password || ''), sub.password_hash)) {
       recordFailure(req, 'sub');
       throw new HttpError(401, 'Email or password is incorrect.');
     }
     clearFailures(req, 'sub');
-    createSession(res, 'subscriber', sub.id);
+    await createSession(res, 'subscriber', sub.id);
     return send(res, 200, { ok: true });
   }
 
   if (m === 'POST' && pathname === '/api/logout') {
-    destroySession(req, res, 'subscriber');
+    await destroySession(req, res, 'subscriber');
     return send(res, 200, { ok: true });
   }
 
   if (m === 'GET' && pathname === '/api/me') {
-    const sub = currentSubscriber(req);
+    const sub = await currentSubscriber(req);
     if (!sub) return send(res, 200, { subscriber: null });
     let briefs = [];
     if (sub.status === 'active') {
       const rank = TIER[sub.tier]?.rank || 0;
       const allowed = TIERS.filter(t => t.rank <= rank).map(t => t.id);
-      briefs = db.prepare(`SELECT * FROM briefs WHERE published = 1 AND tier IN (${allowed.map(() => '?').join(',')}) ORDER BY created_at DESC, id DESC`)
-        .all(...allowed).map(fullBrief);
+      briefs = (await all('SELECT * FROM briefs WHERE published AND tier = ANY($1) ORDER BY created_at DESC, id DESC', [allowed])).map(fullBrief);
     }
     return send(res, 200, { subscriber: publicSub(sub), briefs });
   }
@@ -272,24 +232,24 @@ async function api(req, res, url) {
     if (!ADMIN_PASSWORD) throw new HttpError(503, 'Admin access is not configured yet. Set ADMIN_PASSWORD on the server.');
     if (!safeEqual(String(b.passcode || ''), ADMIN_PASSWORD)) { recordFailure(req, 'admin'); throw new HttpError(401, 'Incorrect passcode.'); }
     clearFailures(req, 'admin');
-    createSession(res, 'admin');
+    await createSession(res, 'admin');
     return send(res, 200, { ok: true });
   }
   if (m === 'POST' && pathname === '/api/admin/logout') {
-    destroySession(req, res, 'admin');
+    await destroySession(req, res, 'admin');
     return send(res, 200, { ok: true });
   }
   if (m === 'GET' && pathname === '/api/admin/session') {
-    return send(res, 200, { admin: !!readSession(req, 'admin') });
+    return send(res, 200, { admin: !!(await readSession(req, 'admin')) });
   }
 
-  if (pathname.startsWith('/api/admin/')) requireAdmin(req);
+  if (pathname.startsWith('/api/admin/')) await requireAdmin(req);
 
   if (m === 'GET' && pathname === '/api/admin/dashboard') {
-    const subs = db.prepare('SELECT * FROM subscribers ORDER BY created_at DESC, id DESC').all();
+    const subs = await all('SELECT * FROM subscribers ORDER BY created_at DESC, id DESC');
     const active = subs.filter(s => s.status === 'active');
     const mrr = active.reduce((sum, s) => sum + (TIER[s.tier]?.value || 0), 0);
-    const briefs = db.prepare('SELECT * FROM briefs ORDER BY created_at DESC, id DESC').all().map(fullBrief);
+    const briefs = (await all('SELECT * FROM briefs ORDER BY created_at DESC, id DESC')).map(fullBrief);
     return send(res, 200, {
       mrr, goal: MRR_GOAL, activeCount: active.length,
       pendingCount: subs.length - active.length,
@@ -301,9 +261,9 @@ async function api(req, res, url) {
   if (m === 'POST' && (mm = pathname.match(/^\/api\/admin\/subscribers\/(\d+)\/status$/))) {
     const b = await readJson(req);
     if (!['active', 'pending'].includes(b.status)) throw new HttpError(400, 'Invalid status.');
-    const r = db.prepare(`UPDATE subscribers SET status = ?, activated_at = CASE WHEN ? = 'active' THEN ? ELSE activated_at END WHERE id = ?`)
-      .run(b.status, b.status, new Date().toISOString(), Number(mm[1]));
-    if (!r.changes) throw new HttpError(404, 'Subscriber not found.');
+    const n = await run(`UPDATE subscribers SET status = $1, activated_at = CASE WHEN $1 = 'active' THEN now() ELSE activated_at END WHERE id = $2`,
+      [b.status, Number(mm[1])]);
+    if (!n) throw new HttpError(404, 'Subscriber not found.');
     return send(res, 200, { ok: true });
   }
 
@@ -311,9 +271,9 @@ async function api(req, res, url) {
     const id = Number(mm[1]);
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
     const temp = Array.from(crypto.randomBytes(12), x => alphabet[x % alphabet.length]).join('');
-    const r = db.prepare('UPDATE subscribers SET password_hash = ? WHERE id = ?').run(hashPassword(temp), id);
-    if (!r.changes) throw new HttpError(404, 'Subscriber not found.');
-    db.prepare("DELETE FROM sessions WHERE kind = 'subscriber' AND subscriber_id = ?").run(id);
+    const n = await run('UPDATE subscribers SET password_hash = $1 WHERE id = $2', [hashPassword(temp), id]);
+    if (!n) throw new HttpError(404, 'Subscriber not found.');
+    await run("DELETE FROM sessions WHERE kind = 'subscriber' AND subscriber_id = $1", [id]);
     return send(res, 200, { temporaryPassword: temp });
   }
 
@@ -322,23 +282,23 @@ async function api(req, res, url) {
     const title = str(b.title, 'Title', { max: 240 });
     const body = str(b.body, 'Body', { max: 100_000 });
     if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
-    const r = db.prepare('INSERT INTO briefs (title, tier, body, published, created_at) VALUES (?,?,?,?,?)')
-      .run(title, b.tier, body, b.published === false ? 0 : 1, new Date().toISOString());
-    return send(res, 201, { id: Number(r.lastInsertRowid) });
+    const row = await one('INSERT INTO briefs (title, tier, body, published) VALUES ($1,$2,$3,$4) RETURNING id',
+      [title, b.tier, body, b.published !== false]);
+    return send(res, 201, { id: row.id });
   }
 
   if ((mm = pathname.match(/^\/api\/admin\/briefs\/(\d+)$/))) {
     const id = Number(mm[1]);
     if (m === 'DELETE') {
-      const r = db.prepare('DELETE FROM briefs WHERE id = ?').run(id);
-      if (!r.changes) throw new HttpError(404, 'Brief not found.');
+      const n = await run('DELETE FROM briefs WHERE id = $1', [id]);
+      if (!n) throw new HttpError(404, 'Brief not found.');
       return send(res, 200, { ok: true });
     }
     if (m === 'PATCH') {
       const b = await readJson(req);
       if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');
-      const r = db.prepare('UPDATE briefs SET published = ? WHERE id = ?').run(b.published ? 1 : 0, id);
-      if (!r.changes) throw new HttpError(404, 'Brief not found.');
+      const n = await run('UPDATE briefs SET published = $1 WHERE id = $2', [b.published, id]);
+      if (!n) throw new HttpError(404, 'Brief not found.');
       return send(res, 200, { ok: true });
     }
   }
@@ -387,3 +347,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => console.log(`Tax Intelligence app running at http://localhost:${PORT}`));
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => { server.close(() => db.close().finally(() => process.exit(0))); setTimeout(() => process.exit(0), 5000).unref(); });
+}

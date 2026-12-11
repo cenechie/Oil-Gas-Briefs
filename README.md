@@ -4,17 +4,21 @@ Web app built from the single-file prototype: a public landing page with tiers, 
 
 ## Run
 
-Needs Node 22.13 or newer (uses the built-in `node:sqlite`; no npm packages).
+Needs Node 22.13 or newer.
 
 ```
+npm install
 npm start            # http://localhost:3000
 ```
+
+Data is stored in Postgres. Locally, without `DATABASE_URL`, the app runs an embedded Postgres (PGlite) under `./data`, so no database install is needed.
 
 | Env var          | Purpose                                              | Default                 |
 |------------------|------------------------------------------------------|-------------------------|
 | `ADMIN_PASSWORD` | Admin console passcode (required in production)      | `admin-dev-only` in dev |
 | `PORT`           | HTTP port                                            | `3000`                  |
-| `DATA_DIR`       | Where `app.db` (SQLite) is kept; mount a volume here | `./data`                |
+| `DATABASE_URL`   | Postgres connection string (production)              | embedded dev database   |
+| `DATA_DIR`       | Local dev database folder; also where a legacy SQLite `app.db` is imported from | `./data` |
 | `NODE_ENV`       | `production` turns on Secure cookies and requires `ADMIN_PASSWORD` | |
 
 ## What changed from the prototype
@@ -36,6 +40,8 @@ npm start            # http://localhost:3000
 Deployed on Railway as project `ng-oilgas-tax-intelligence`, service `web`:
 https://web-production-65732873.up.railway.app
 
-- Volume `app-data` mounted at `/data` holds the SQLite database.
-- Variables: `NODE_ENV=production`, `DATA_DIR=/data`, `PORT=8080`, and `ADMIN_PASSWORD` (set in the dashboard; admin stays locked until it is).
-- Manual deploy from this folder: `railway up --service web`.
+- Data lives in the project's `Postgres` service; `web` gets `DATABASE_URL=${{Postgres.DATABASE_URL}}` over Railway's private network.
+- On first start against an empty Postgres, the app copies any legacy SQLite data from `DATA_DIR/app.db` (the old `app-data` volume at `/data`), keeping IDs, passwords and sessions.
+- Variables: `NODE_ENV=production`, `DATA_DIR=/data`, `PORT=8080`, `DATABASE_URL`, and `ADMIN_PASSWORD` (set in the dashboard).
+- Pushing to `main` on GitHub deploys automatically.
+- Scaling out: once the `app-data` volume is detached, the number of `web` replicas can be raised. Sessions are in Postgres, so users stay signed in across copies; the login-attempt limit is counted per copy.
