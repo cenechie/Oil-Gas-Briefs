@@ -1,6 +1,8 @@
 // Nigeria Oil & Gas Tax Intelligence — client.
 // Hash routes: #/  #/subscribe[?tier=x]  #/portal  #/admin
 
+import { mountEditor, toolbarHtml } from './editor.js';
+
 const view = document.getElementById('view');
 let config = { tiers: [], goal: 0 };
 
@@ -45,7 +47,7 @@ function briefCard(b, { excerpt = false, admin = false } = {}) {
         ? `UNPUBLISHED &middot; ${b.publishedAt ? `first published ${fmtDate(b.publishedAt)}` : `draft started ${fmtDate(b.createdAt)}`}`
         : fmtDate(b.publishedAt || b.createdAt)}</div>
       <h3 class="brief-title">${esc(b.title)}<span class="tier-flag">${esc(tierName(b.tier))}</span></h3>
-      <div class="brief-body${excerpt ? ' excerpt' : ''}">${esc(excerpt ? b.excerpt : b.body)}</div>
+      <div class="brief-body${excerpt ? ' excerpt' : ''}">${excerpt ? esc(b.excerpt) : b.body /* cleaned by the server */}</div>
       ${admin ? `<div class="brief-actions">
         ${b.published === false ? `<button class="small-btn" data-action="edit-brief" data-id="${b.id}">Edit</button>` : ''}
         <button class="small-btn" data-action="toggle-brief" data-id="${b.id}" data-published="${b.published ? '1' : '0'}">${b.published ? 'Unpublish' : 'Publish'}</button>
@@ -167,8 +169,20 @@ async function renderPortal(params) {
 
 let adminFilter = { q: '', status: 'all' };
 let editingBrief = null; // draft currently loaded into the brief form
+let briefEditor = null;  // the mounted formatting editor
 
-async function renderAdmin() {
+// Re-rendering the admin page (filters, activating subscribers, …) must not wipe a brief being written.
+function snapshotBriefForm() {
+  const form = document.getElementById('brief-form');
+  if (!form || !briefEditor) return null;
+  return {
+    title: form.elements.title.value, tier: form.elements.tier.value, draft: form.elements.draft.checked,
+    body: briefEditor.isBlank() ? '' : briefEditor.getHTML()
+  };
+}
+
+async function renderAdmin({ keepForm = true } = {}) {
+  const saved = keepForm ? snapshotBriefForm() : null;
   const { admin } = await api('/api/admin/session');
   if (!admin) {
     view.innerHTML = `
@@ -241,7 +255,14 @@ async function renderAdmin() {
         <div><label for="b-title">Title</label><input id="b-title" required name="title" value="${esc(editingBrief?.title ?? '')}"></div>
         <div><label for="b-tier">Minimum tier required to read</label>
           <select id="b-tier" name="tier">${config.tiers.map(t => `<option value="${t.id}"${editingBrief?.tier === t.id ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
-        <div><label for="b-body">Body</label><textarea id="b-body" required name="body" placeholder="Write the brief… The first paragraph is shown as the public teaser.">${esc(editingBrief?.body ?? '')}</textarea></div>
+        <div>
+          <label id="b-body-label">Body</label>
+          <div class="editor" id="b-editor">
+            <div class="editor-toolbar" role="toolbar" aria-label="Formatting" aria-controls="b-body">${toolbarHtml()}</div>
+            <div class="editor-area brief-body" id="b-body" contenteditable="true" role="textbox" aria-multiline="true" aria-labelledby="b-body-label" spellcheck="true"></div>
+          </div>
+          <div class="hint">Select words, then use the toolbar (or Ctrl+B, Ctrl+I, Ctrl+U). The first paragraph is shown as the public teaser.</div>
+        </div>
         <label class="check"><input type="checkbox" name="draft"${editingBrief ? ' checked' : ''}> ${editingBrief ? 'Keep as unpublished draft' : 'Save as unpublished draft'}</label>
         <div class="btn-row tight">
           <button class="btn" type="submit">${editingBrief ? 'Save changes' : 'Publish brief'}</button>
@@ -303,7 +324,14 @@ async function renderAdmin() {
   }); }, 250));
   document.getElementById('f-status').addEventListener('change', e => { adminFilter.status = e.target.value; renderAdmin(); });
 
-  document.getElementById('cancel-edit')?.addEventListener('click', async () => { editingBrief = null; await renderAdmin(); });
+  briefEditor = mountEditor(document.getElementById('b-editor'), saved ? saved.body : (editingBrief?.body ?? ''));
+  document.getElementById('b-body-label').addEventListener('click', () => briefEditor.focus());
+  if (saved) {
+    const form = document.getElementById('brief-form');
+    form.elements.title.value = saved.title; form.elements.tier.value = saved.tier; form.elements.draft.checked = saved.draft;
+  }
+
+  document.getElementById('cancel-edit')?.addEventListener('click', async () => { editingBrief = null; await renderAdmin({ keepForm: false }); });
 
   const bf = document.getElementById('brief-form');
   bf.addEventListener('submit', e => {
@@ -311,12 +339,13 @@ async function renderAdmin() {
     withBusy(bf, async () => {
       const f = formData(bf);
       try {
-        const payload = { title: f.title, tier: f.tier, body: f.body, published: !f.draft };
+        if (briefEditor.isBlank()) { notice(document.getElementById('brief-msg'), 'error', 'Write the body of the brief first.'); briefEditor.focus(); return; }
+        const payload = { title: f.title, tier: f.tier, body: briefEditor.getHTML(), published: !f.draft };
         const wasEditing = !!editingBrief;
         if (editingBrief) await api(`/api/admin/briefs/${editingBrief.id}`, { method: 'PUT', body: payload });
         else await api('/api/admin/briefs', { method: 'POST', body: payload });
         editingBrief = null;
-        await renderAdmin();
+        await renderAdmin({ keepForm: false });
         notice(document.getElementById('brief-msg'), 'success',
           f.draft ? (wasEditing ? 'Draft updated.' : 'Draft saved.') : 'Brief published.');
       } catch (err) { notice(document.getElementById('brief-msg'), 'error', err.message); }
@@ -343,6 +372,7 @@ view.addEventListener('click', async e => {
   const btn = e.target.closest('[data-action]');
   if (!btn) return;
   const { action, id } = btn.dataset;
+  let dropForm = false;
   btn.disabled = true;
   try {
     if (action === 'set-status') {
@@ -354,19 +384,19 @@ view.addEventListener('click', async e => {
     } else if (action === 'edit-brief') {
       const d = await api('/api/admin/dashboard');
       editingBrief = d.briefs.find(b => b.id === Number(id)) || null;
-      await renderAdmin();
+      await renderAdmin({ keepForm: false });
       document.getElementById('brief-form-head')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       document.getElementById('b-title')?.focus({ preventScroll: true });
       return;
     } else if (action === 'toggle-brief') {
       await api(`/api/admin/briefs/${id}`, { method: 'PATCH', body: { published: btn.dataset.published !== '1' } });
-      if (editingBrief?.id === Number(id)) editingBrief = null;
+      if (editingBrief?.id === Number(id)) { editingBrief = null; dropForm = true; }
     } else if (action === 'delete-brief') {
       if (!confirm('Delete this brief permanently? This cannot be undone.')) { btn.disabled = false; return; }
       await api(`/api/admin/briefs/${id}`, { method: 'DELETE' });
-      if (editingBrief?.id === Number(id)) editingBrief = null;
+      if (editingBrief?.id === Number(id)) { editingBrief = null; dropForm = true; }
     }
-    await renderAdmin();
+    await renderAdmin({ keepForm: !dropForm });
   } catch (err) {
     alert(err.message);
     if (err.status === 401) route(); else btn.disabled = false;

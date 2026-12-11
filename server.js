@@ -7,6 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openDatabase } from './db.js';
+import { cleanHtml, textToHtml, teaserText, isBlank } from './richtext.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -149,10 +150,17 @@ const publicSub = s => s && ({
   id: s.id, name: s.name, email: s.email, company: s.company, tier: s.tier,
   status: s.status, createdAt: s.created_at, activatedAt: s.activated_at
 });
-const fullBrief = b => ({ id: b.id, title: b.title, tier: b.tier, body: b.body, published: !!b.published, createdAt: b.created_at, publishedAt: b.published_at });
+// Bodies are cleaned on the way in and again on the way out.
+const fullBrief = b => ({ id: b.id, title: b.title, tier: b.tier, body: cleanHtml(b.body), published: !!b.published, createdAt: b.created_at, publishedAt: b.published_at });
+function briefBody(raw) {
+  if (typeof raw !== 'string' || raw.length > 400_000) throw new HttpError(400, 'Body is missing or too long.');
+  const html = cleanHtml(raw);
+  if (isBlank(html)) throw new HttpError(400, 'Body is required.');
+  if (html.length > 200_000) throw new HttpError(400, 'Body is too long.');
+  return html;
+}
 function teaserBrief(b) {
-  const first = b.body.split(/\n\s*\n/)[0];
-  return { id: b.id, title: b.title, tier: b.tier, excerpt: first.length > 320 ? first.slice(0, 317).trimEnd() + '…' : first, createdAt: b.created_at, publishedAt: b.published_at };
+  return { id: b.id, title: b.title, tier: b.tier, excerpt: teaserText(cleanHtml(b.body)), createdAt: b.created_at, publishedAt: b.published_at };
 }
 async function requireAdmin(req) {
   if (!(await readSession(req, 'admin'))) throw new HttpError(401, 'Admin sign-in required.');
@@ -280,9 +288,10 @@ async function api(req, res, url) {
   if (m === 'POST' && pathname === '/api/admin/briefs') {
     const b = await readJson(req);
     const title = str(b.title, 'Title', { max: 240 });
-    const body = str(b.body, 'Body', { max: 100_000 });
+    const body = briefBody(b.body);
     if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
-    const row = await one('INSERT INTO briefs (title, tier, body, published, published_at) VALUES ($1,$2,$3,$4, CASE WHEN $4 THEN now() END) RETURNING id',
+    const row = await one(`INSERT INTO briefs (title, tier, body, body_format, published, published_at)
+                           VALUES ($1,$2,$3,'html',$4, CASE WHEN $4 THEN now() END) RETURNING id`,
       [title, b.tier, body, b.published !== false]);
     return send(res, 201, { id: row.id });
   }
@@ -298,10 +307,10 @@ async function api(req, res, url) {
       // Full edit: drafts only, so published content never changes under readers.
       const b = await readJson(req);
       const title = str(b.title, 'Title', { max: 240 });
-      const body = str(b.body, 'Body', { max: 100_000 });
+      const body = briefBody(b.body);
       if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
       if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');
-      const n = await run(`UPDATE briefs SET title = $1, tier = $2, body = $3, published = $4,
+      const n = await run(`UPDATE briefs SET title = $1, tier = $2, body = $3, body_format = 'html', published = $4,
                       published_at = CASE WHEN $4 THEN COALESCE(published_at, now()) ELSE published_at END
        WHERE id = $5 AND NOT published`,
         [title, b.tier, body, b.published, id]);
@@ -370,8 +379,10 @@ async function restoreBackup(b) {
       }
       for (const x of b.briefs) {
         const published = x.published !== false;
-        await c.query('INSERT INTO briefs (id, title, tier, body, published, created_at, published_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-          [x.id, x.title, x.tier, x.body, published, x.created_at ?? new Date(), x.published_at ?? (published ? (x.created_at ?? new Date()) : null)]);
+        const body = cleanHtml(x.body_format === 'html' ? x.body : textToHtml(x.body));
+        await c.query(`INSERT INTO briefs (id, title, tier, body, body_format, published, created_at, published_at)
+                       VALUES ($1,$2,$3,$4,'html',$5,$6,$7)`,
+          [x.id, x.title, x.tier, body, published, x.created_at ?? new Date(), x.published_at ?? (published ? (x.created_at ?? new Date()) : null)]);
       }
       for (const t of ['subscribers', 'briefs']) {
         await c.query(`SELECT setval(pg_get_serial_sequence('${t}','id'), COALESCE((SELECT MAX(id) FROM ${t}), 0) + 1, false)`);

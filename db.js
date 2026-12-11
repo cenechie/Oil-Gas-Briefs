@@ -4,6 +4,7 @@
 import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
+import { textToHtml } from './richtext.js';
 
 const SEED_BRIEF = {
   title: 'Cost Recovery Disputes Under the Nigeria Tax Act',
@@ -33,6 +34,7 @@ const SCHEMA = `
     published_at TIMESTAMPTZ               -- first time it went live, kept if later unpublished
   );
   ALTER TABLE briefs ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+  ALTER TABLE briefs ADD COLUMN IF NOT EXISTS body_format TEXT NOT NULL DEFAULT 'text';
   CREATE INDEX IF NOT EXISTS briefs_published_at ON briefs (published, published_at DESC);
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -88,6 +90,12 @@ export async function openDatabase({ dataDir }) {
       if (rows[0].n === 0) {
         await c.query('INSERT INTO briefs (title, tier, body) VALUES ($1,$2,$3)', [SEED_BRIEF.title, SEED_BRIEF.tier, SEED_BRIEF.body]);
       }
+      // Older briefs were plain text: convert them to formatted HTML once.
+      const legacy = await c.query("SELECT id, body FROM briefs WHERE body_format = 'text'");
+      for (const r of legacy.rows) {
+        await c.query("UPDATE briefs SET body = $1, body_format = 'html' WHERE id = $2", [textToHtml(r.body), r.id]);
+      }
+      if (legacy.rows.length) console.log(`Converted ${legacy.rows.length} brief(s) to formatted text.`);
       // Briefs that are live but have no publish date yet (older data) use their creation date.
       await c.query('UPDATE briefs SET published_at = created_at WHERE published AND published_at IS NULL');
       await c.query('DELETE FROM sessions WHERE expires_at < $1', [Date.now()]);
