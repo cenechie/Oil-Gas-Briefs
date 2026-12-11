@@ -22,6 +22,12 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+// Header reflects whether a subscriber is signed in.
+function refreshNav(subscriber) {
+  document.getElementById('nav-portal').textContent = subscriber ? 'My briefs' : 'Sign in';
+  document.getElementById('nav-signup').hidden = !!subscriber;
+}
+
 function notice(el, kind, text) { el.className = `notice ${kind}`; el.textContent = text; }
 
 function formData(form) { return Object.fromEntries(new FormData(form).entries()); }
@@ -77,8 +83,8 @@ async function renderHome() {
       <h2 class="section-head">Latest Briefs</h2>
       ${briefs.length ? briefs.map(b => briefCard(b, { excerpt: true })).join('') : '<div class="empty">No briefs published yet.</div>'}
       <div class="btn-row">
-        <a class="btn" href="#/subscribe">Request a subscription</a>
-        <a class="btn secondary" href="#/portal">Subscriber sign in</a>
+        <a class="btn" href="#/subscribe">Sign up</a>
+        <a class="btn secondary" href="#/portal">Sign in</a>
       </div>
     </section>`;
 }
@@ -86,15 +92,16 @@ async function renderHome() {
 function renderSubscribe(params) {
   const tier = params.get('tier') || 'corporate';
   view.innerHTML = `
-    <h2 class="section-head">Request a Subscription</h2>
-    <div class="prose"><p>Submit your details and choose a password for the subscriber portal. A member of the team will follow up to arrange payment; your briefs unlock as soon as your subscription is activated.</p></div>
+    <h2 class="section-head">Sign Up</h2>
+    <div class="prose"><p>Create your subscriber account: enter your details and choose a password. You'll use your email and this password to sign in whenever you come back. A member of the team will follow up to arrange payment; your briefs unlock as soon as your subscription is activated.</p>
+      <p>Already subscribed? <a href="#/portal">Sign in</a>.</p></div>
     <form class="stack" id="subscribe-form" novalidate>
       <div><label for="s-name">Full name</label><input id="s-name" required name="name" autocomplete="name"></div>
       <div><label for="s-email">Work email</label><input id="s-email" required name="email" type="email" autocomplete="email"></div>
       <div><label for="s-company">Company</label><input id="s-company" required name="company" autocomplete="organization"></div>
       <div><label for="s-tier">Tier</label><select id="s-tier" name="tier">${tierOptions(tier)}</select></div>
       <div><label for="s-pw">Portal password</label><input id="s-pw" required name="password" type="password" minlength="8" autocomplete="new-password"><div class="hint">At least 8 characters.</div></div>
-      <button class="btn" type="submit">Submit request</button>
+      <button class="btn" type="submit">Create account</button>
     </form>
     <div id="msg" class="notice" role="status"></div>`;
 
@@ -104,33 +111,33 @@ function renderSubscribe(params) {
     e.preventDefault();
     withBusy(form, async () => {
       try {
-        const r = await api('/api/subscribe', { method: 'POST', body: formData(form) });
-        form.reset();
-        msg.className = 'notice success';
-        msg.innerHTML = `Request received. We'll follow up at <strong>${esc(r.email)}</strong> to arrange payment. <a href="#/portal">Go to your portal</a>.`;
+        await api('/api/subscribe', { method: 'POST', body: formData(form) });
+        location.hash = '#/portal?welcome=1';
       } catch (err) { notice(msg, 'error', err.message); }
     });
   });
 }
 
-async function renderPortal() {
+async function renderPortal(params) {
   const me = await api('/api/me');
+  refreshNav(me.subscriber);
   if (!me.subscriber) {
     view.innerHTML = `
-      <h2 class="section-head">Subscriber Portal</h2>
-      <div class="prose"><p>Sign in with the email and password you used when requesting your subscription.</p></div>
+      <h2 class="section-head">Sign In</h2>
+      <div class="prose"><p>Sign in with the email and password you chose when you signed up.</p></div>
       <form class="stack" id="login-form">
         <div><label for="l-email">Email</label><input id="l-email" required name="email" type="email" autocomplete="email"></div>
         <div><label for="l-pw">Password</label><input id="l-pw" required name="password" type="password" autocomplete="current-password"></div>
         <button class="btn" type="submit">Sign in</button>
       </form>
       <div id="msg" class="notice" role="status"></div>
-      <p class="muted">No subscription yet? <a href="#/subscribe">Request one</a>.</p>`;
+      <p class="muted">New here? <a href="#/subscribe">Sign up</a>.</p>
+      <p class="muted">Forgotten your password? Contact the team and we'll reset it for you.</p>`;
     const form = document.getElementById('login-form');
     form.addEventListener('submit', e => {
       e.preventDefault();
       withBusy(form, async () => {
-        try { await api('/api/login', { method: 'POST', body: formData(form) }); route(); }
+        try { await api('/api/login', { method: 'POST', body: formData(form) }); location.hash = '#/portal'; route(); }
         catch (err) { notice(document.getElementById('msg'), 'error', err.message); }
       });
     });
@@ -138,8 +145,10 @@ async function renderPortal() {
   }
 
   const s = me.subscriber;
+  const welcome = params.get('welcome') === '1';
   view.innerHTML = `
-    <h2 class="section-head">Welcome back, ${esc(s.name.split(' ')[0])}</h2>
+    ${welcome ? `<div class="notice success">Your account is created. We'll follow up at <strong>${esc(s.email)}</strong> to arrange payment. Next time, sign in with this email and your password.</div>` : ''}
+    <h2 class="section-head">${welcome ? 'Welcome' : 'Welcome back'}, ${esc(s.name.split(' ')[0])}</h2>
     <div class="prose">
       <p>${esc(s.company)} &middot; Tier: <strong>${esc(tierName(s.tier))}</strong> &middot; Status: <span class="pill ${s.status === 'active' ? 'active' : 'pending'}">${esc(s.status)}</span></p>
     </div>
@@ -150,7 +159,7 @@ async function renderPortal() {
         ? '<div class="notice">Your subscription is pending activation. Your briefs will appear here once payment is confirmed.</div>'
         : me.briefs.length ? me.briefs.map(b => briefCard(b)).join('') : '<div class="empty">No briefs for your tier yet.</div>'}
     </section>`;
-  document.getElementById('logout').addEventListener('click', async () => { await api('/api/logout', { method: 'POST' }); route(); });
+  document.getElementById('logout').addEventListener('click', async () => { await api('/api/logout', { method: 'POST' }); location.hash = '#/portal'; route(); });
 }
 
 let adminFilter = { q: '', status: 'all' };
@@ -215,7 +224,8 @@ async function renderAdmin() {
             <td>${esc(tierName(s.tier))}</td>
             <td>${fmtDate(s.createdAt)}</td>
             <td><span class="pill ${s.status === 'active' ? 'active' : 'pending'}">${esc(s.status)}</span></td>
-            <td><button class="small-btn" data-action="set-status" data-id="${s.id}" data-status="${s.status === 'active' ? 'pending' : 'active'}">${s.status === 'active' ? 'Pause' : 'Activate'}</button></td>
+            <td class="row-actions"><button class="small-btn" data-action="set-status" data-id="${s.id}" data-status="${s.status === 'active' ? 'pending' : 'active'}">${s.status === 'active' ? 'Pause' : 'Activate'}</button>
+              <button class="small-btn" data-action="reset-password" data-id="${s.id}" data-email="${esc(s.email)}">Reset password</button></td>
           </tr>`).join('')}
         </tbody>
       </table></div>`}
@@ -284,6 +294,10 @@ view.addEventListener('click', async e => {
   try {
     if (action === 'set-status') {
       await api(`/api/admin/subscribers/${id}/status`, { method: 'POST', body: { status: btn.dataset.status } });
+    } else if (action === 'reset-password') {
+      if (!confirm(`Reset the password for ${btn.dataset.email}? Their current password will stop working and they will be signed out.`)) { btn.disabled = false; return; }
+      const r = await api(`/api/admin/subscribers/${id}/reset-password`, { method: 'POST' });
+      prompt(`Temporary password for ${btn.dataset.email}. Copy it and send it to them; it will not be shown again.`, r.temporaryPassword);
     } else if (action === 'toggle-brief') {
       await api(`/api/admin/briefs/${id}`, { method: 'PATCH', body: { published: btn.dataset.published !== '1' } });
     } else if (action === 'delete-brief') {
@@ -309,7 +323,7 @@ async function route() {
   });
   try {
     if (tab === 'subscribe') renderSubscribe(params);
-    else if (tab === 'portal') await renderPortal();
+    else if (tab === 'portal') await renderPortal(params);
     else if (tab === 'admin') await renderAdmin();
     else await renderHome();
   } catch (err) {
@@ -320,4 +334,5 @@ async function route() {
 
 window.addEventListener('hashchange', route);
 config = await api('/api/config');
+if (!location.hash.startsWith('#/portal')) api('/api/me').then(m => refreshNav(m.subscriber)).catch(() => {});
 route();

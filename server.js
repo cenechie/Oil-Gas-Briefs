@@ -136,18 +136,24 @@ function appendCookie(res, c) {
   res.setHeader('Set-Cookie', prev ? [].concat(prev, c) : c);
 }
 
-// Simple per-IP throttle for login endpoints.
+// Per-IP throttle for login endpoints: 10 failed attempts per 15 minutes.
 const attempts = new Map();
-function throttled(req, key) {
+function attemptKey(req, key) {
   const fwd = TRUST_PROXY ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
-  const id = `${key}:${fwd || req.socket.remoteAddress}`;
-  const now = Date.now();
-  const rec = attempts.get(id) || { n: 0, reset: now + 15 * 60e3 };
-  if (now > rec.reset) { rec.n = 0; rec.reset = now + 15 * 60e3; }
+  return `${key}:${fwd || req.socket.remoteAddress}`;
+}
+function throttled(req, key) {
+  const rec = attempts.get(attemptKey(req, key));
+  if (rec && Date.now() > rec.reset) { attempts.delete(attemptKey(req, key)); return false; }
+  return !!rec && rec.n >= 10;
+}
+function recordFailure(req, key) {
+  const id = attemptKey(req, key);
+  const rec = attempts.get(id) || { n: 0, reset: Date.now() + 15 * 60e3 };
   rec.n++;
   attempts.set(id, rec);
-  return rec.n > 10;
 }
+const clearFailures = (req, key) => attempts.delete(attemptKey(req, key));
 
 // ---------- HTTP helpers ----------
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -233,8 +239,10 @@ async function api(req, res, url) {
     const b = await readJson(req);
     const sub = db.prepare('SELECT * FROM subscribers WHERE email = ?').get(String(b.email || '').trim().toLowerCase());
     if (!sub || !verifyPassword(String(b.password || ''), sub.password_hash)) {
+      recordFailure(req, 'sub');
       throw new HttpError(401, 'Email or password is incorrect.');
     }
+    clearFailures(req, 'sub');
     createSession(res, 'subscriber', sub.id);
     return send(res, 200, { ok: true });
   }
@@ -262,7 +270,8 @@ async function api(req, res, url) {
     if (throttled(req, 'admin')) throw new HttpError(429, 'Too many attempts. Try again in 15 minutes.');
     const b = await readJson(req);
     if (!ADMIN_PASSWORD) throw new HttpError(503, 'Admin access is not configured yet. Set ADMIN_PASSWORD on the server.');
-    if (!safeEqual(String(b.passcode || ''), ADMIN_PASSWORD)) throw new HttpError(401, 'Incorrect passcode.');
+    if (!safeEqual(String(b.passcode || ''), ADMIN_PASSWORD)) { recordFailure(req, 'admin'); throw new HttpError(401, 'Incorrect passcode.'); }
+    clearFailures(req, 'admin');
     createSession(res, 'admin');
     return send(res, 200, { ok: true });
   }
@@ -296,6 +305,16 @@ async function api(req, res, url) {
       .run(b.status, b.status, new Date().toISOString(), Number(mm[1]));
     if (!r.changes) throw new HttpError(404, 'Subscriber not found.');
     return send(res, 200, { ok: true });
+  }
+
+  if (m === 'POST' && (mm = pathname.match(/^\/api\/admin\/subscribers\/(\d+)\/reset-password$/))) {
+    const id = Number(mm[1]);
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+    const temp = Array.from(crypto.randomBytes(12), x => alphabet[x % alphabet.length]).join('');
+    const r = db.prepare('UPDATE subscribers SET password_hash = ? WHERE id = ?').run(hashPassword(temp), id);
+    if (!r.changes) throw new HttpError(404, 'Subscriber not found.');
+    db.prepare("DELETE FROM sessions WHERE kind = 'subscriber' AND subscriber_id = ?").run(id);
+    return send(res, 200, { temporaryPassword: temp });
   }
 
   if (m === 'POST' && pathname === '/api/admin/briefs') {
