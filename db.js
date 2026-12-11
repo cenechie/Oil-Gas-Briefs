@@ -29,9 +29,11 @@ const SCHEMA = `
     tier TEXT NOT NULL,
     body TEXT NOT NULL,
     published BOOLEAN NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_at TIMESTAMPTZ               -- first time it went live, kept if later unpublished
   );
-  CREATE INDEX IF NOT EXISTS briefs_published_created ON briefs (published, created_at DESC);
+  ALTER TABLE briefs ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+  CREATE INDEX IF NOT EXISTS briefs_published_at ON briefs (published, published_at DESC);
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     kind TEXT NOT NULL,                    -- 'admin' | 'subscriber'
@@ -78,12 +80,16 @@ export async function openDatabase({ dataDir }) {
     // Advisory lock so several app copies starting together don't race on setup/import.
     await c.query('SELECT pg_advisory_lock(727001)');
     try {
-      for (const stmt of SCHEMA.split(';').map(s => s.trim()).filter(Boolean)) await c.query(stmt);
+      // Strip -- comments before splitting so a ';' inside a comment can't break a statement.
+      const statements = SCHEMA.replace(/--[^\n]*/g, '').split(';').map(s => s.trim()).filter(Boolean);
+      for (const stmt of statements) await c.query(stmt);
       await importLegacySqlite(c, path.join(dataDir, 'app.db'));
       const { rows } = await c.query('SELECT COUNT(*)::int AS n FROM briefs');
       if (rows[0].n === 0) {
         await c.query('INSERT INTO briefs (title, tier, body) VALUES ($1,$2,$3)', [SEED_BRIEF.title, SEED_BRIEF.tier, SEED_BRIEF.body]);
       }
+      // Briefs that are live but have no publish date yet (older data) use their creation date.
+      await c.query('UPDATE briefs SET published_at = created_at WHERE published AND published_at IS NULL');
       await c.query('DELETE FROM sessions WHERE expires_at < $1', [Date.now()]);
     } finally {
       await c.query('SELECT pg_advisory_unlock(727001)');

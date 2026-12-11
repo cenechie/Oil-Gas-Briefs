@@ -41,7 +41,9 @@ async function withBusy(form, fn) {
 function briefCard(b, { excerpt = false, admin = false } = {}) {
   return `
     <article class="brief-card${b.published === false ? ' draft' : ''}">
-      <div class="brief-stamp">No. ${String(b.id).padStart(4, '0')} &middot; ${fmtDate(b.createdAt)}${b.published === false ? ' &middot; UNPUBLISHED' : ''}</div>
+      <div class="brief-stamp">No. ${String(b.id).padStart(4, '0')} &middot; ${b.published === false
+        ? `UNPUBLISHED &middot; ${b.publishedAt ? `first published ${fmtDate(b.publishedAt)}` : `draft started ${fmtDate(b.createdAt)}`}`
+        : fmtDate(b.publishedAt || b.createdAt)}</div>
       <h3 class="brief-title">${esc(b.title)}<span class="tier-flag">${esc(tierName(b.tier))}</span></h3>
       <div class="brief-body${excerpt ? ' excerpt' : ''}">${esc(excerpt ? b.excerpt : b.body)}</div>
       ${admin ? `<div class="brief-actions">

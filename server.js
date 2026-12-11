@@ -149,10 +149,10 @@ const publicSub = s => s && ({
   id: s.id, name: s.name, email: s.email, company: s.company, tier: s.tier,
   status: s.status, createdAt: s.created_at, activatedAt: s.activated_at
 });
-const fullBrief = b => ({ id: b.id, title: b.title, tier: b.tier, body: b.body, published: !!b.published, createdAt: b.created_at });
+const fullBrief = b => ({ id: b.id, title: b.title, tier: b.tier, body: b.body, published: !!b.published, createdAt: b.created_at, publishedAt: b.published_at });
 function teaserBrief(b) {
   const first = b.body.split(/\n\s*\n/)[0];
-  return { id: b.id, title: b.title, tier: b.tier, excerpt: first.length > 320 ? first.slice(0, 317).trimEnd() + '…' : first, createdAt: b.created_at };
+  return { id: b.id, title: b.title, tier: b.tier, excerpt: first.length > 320 ? first.slice(0, 317).trimEnd() + '…' : first, createdAt: b.created_at, publishedAt: b.published_at };
 }
 async function requireAdmin(req) {
   if (!(await readSession(req, 'admin'))) throw new HttpError(401, 'Admin sign-in required.');
@@ -173,7 +173,7 @@ async function api(req, res, url) {
   }
 
   if (m === 'GET' && pathname === '/api/briefs/latest') {
-    const rows = await all('SELECT * FROM briefs WHERE published ORDER BY created_at DESC, id DESC LIMIT 3');
+    const rows = await all('SELECT * FROM briefs WHERE published ORDER BY published_at DESC NULLS LAST, id DESC LIMIT 3');
     return send(res, 200, { briefs: rows.map(teaserBrief) });
   }
 
@@ -220,7 +220,7 @@ async function api(req, res, url) {
     if (sub.status === 'active') {
       const rank = TIER[sub.tier]?.rank || 0;
       const allowed = TIERS.filter(t => t.rank <= rank).map(t => t.id);
-      briefs = (await all('SELECT * FROM briefs WHERE published AND tier = ANY($1) ORDER BY created_at DESC, id DESC', [allowed])).map(fullBrief);
+      briefs = (await all('SELECT * FROM briefs WHERE published AND tier = ANY($1) ORDER BY published_at DESC NULLS LAST, id DESC', [allowed])).map(fullBrief);
     }
     return send(res, 200, { subscriber: publicSub(sub), briefs });
   }
@@ -249,7 +249,7 @@ async function api(req, res, url) {
     const subs = await all('SELECT * FROM subscribers ORDER BY created_at DESC, id DESC');
     const active = subs.filter(s => s.status === 'active');
     const mrr = active.reduce((sum, s) => sum + (TIER[s.tier]?.value || 0), 0);
-    const briefs = (await all('SELECT * FROM briefs ORDER BY created_at DESC, id DESC')).map(fullBrief);
+    const briefs = (await all('SELECT * FROM briefs ORDER BY published ASC, COALESCE(published_at, created_at) DESC, id DESC')).map(fullBrief);
     return send(res, 200, {
       mrr, goal: MRR_GOAL, activeCount: active.length,
       pendingCount: subs.length - active.length,
@@ -282,7 +282,7 @@ async function api(req, res, url) {
     const title = str(b.title, 'Title', { max: 240 });
     const body = str(b.body, 'Body', { max: 100_000 });
     if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
-    const row = await one('INSERT INTO briefs (title, tier, body, published) VALUES ($1,$2,$3,$4) RETURNING id',
+    const row = await one('INSERT INTO briefs (title, tier, body, published, published_at) VALUES ($1,$2,$3,$4, CASE WHEN $4 THEN now() END) RETURNING id',
       [title, b.tier, body, b.published !== false]);
     return send(res, 201, { id: row.id });
   }
@@ -301,7 +301,9 @@ async function api(req, res, url) {
       const body = str(b.body, 'Body', { max: 100_000 });
       if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
       if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');
-      const n = await run('UPDATE briefs SET title = $1, tier = $2, body = $3, published = $4 WHERE id = $5 AND NOT published',
+      const n = await run(`UPDATE briefs SET title = $1, tier = $2, body = $3, published = $4,
+                      published_at = CASE WHEN $4 THEN COALESCE(published_at, now()) ELSE published_at END
+       WHERE id = $5 AND NOT published`,
         [title, b.tier, body, b.published, id]);
       if (!n) {
         if (await one('SELECT 1 FROM briefs WHERE id = $1', [id])) throw new HttpError(409, 'Only unpublished briefs can be edited. Unpublish it first.');
@@ -312,7 +314,7 @@ async function api(req, res, url) {
     if (m === 'PATCH') {
       const b = await readJson(req);
       if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');
-      const n = await run('UPDATE briefs SET published = $1 WHERE id = $2', [b.published, id]);
+      const n = await run('UPDATE briefs SET published = $1, published_at = CASE WHEN $1 THEN COALESCE(published_at, now()) ELSE published_at END WHERE id = $2', [b.published, id]);
       if (!n) throw new HttpError(404, 'Brief not found.');
       return send(res, 200, { ok: true });
     }
@@ -367,8 +369,9 @@ async function restoreBackup(b) {
           [s.id, s.name ?? '', s.email, s.company ?? '', s.tier, s.status, s.password_hash, s.created_at ?? new Date(), s.activated_at ?? null]);
       }
       for (const x of b.briefs) {
-        await c.query('INSERT INTO briefs (id, title, tier, body, published, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
-          [x.id, x.title, x.tier, x.body, x.published !== false, x.created_at ?? new Date()]);
+        const published = x.published !== false;
+        await c.query('INSERT INTO briefs (id, title, tier, body, published, created_at, published_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+          [x.id, x.title, x.tier, x.body, published, x.created_at ?? new Date(), x.published_at ?? (published ? (x.created_at ?? new Date()) : null)]);
       }
       for (const t of ['subscribers', 'briefs']) {
         await c.query(`SELECT setval(pg_get_serial_sequence('${t}','id'), COALESCE((SELECT MAX(id) FROM ${t}), 0) + 1, false)`);
