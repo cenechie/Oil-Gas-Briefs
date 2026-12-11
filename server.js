@@ -294,6 +294,21 @@ async function api(req, res, url) {
       if (!n) throw new HttpError(404, 'Brief not found.');
       return send(res, 200, { ok: true });
     }
+    if (m === 'PUT') {
+      // Full edit: drafts only, so published content never changes under readers.
+      const b = await readJson(req);
+      const title = str(b.title, 'Title', { max: 240 });
+      const body = str(b.body, 'Body', { max: 100_000 });
+      if (!TIER[b.tier]) throw new HttpError(400, 'Choose a tier.');
+      if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');
+      const n = await run('UPDATE briefs SET title = $1, tier = $2, body = $3, published = $4 WHERE id = $5 AND NOT published',
+        [title, b.tier, body, b.published, id]);
+      if (!n) {
+        if (await one('SELECT 1 FROM briefs WHERE id = $1', [id])) throw new HttpError(409, 'Only unpublished briefs can be edited. Unpublish it first.');
+        throw new HttpError(404, 'Brief not found.');
+      }
+      return send(res, 200, { ok: true });
+    }
     if (m === 'PATCH') {
       const b = await readJson(req);
       if (typeof b.published !== 'boolean') throw new HttpError(400, 'published must be true or false.');

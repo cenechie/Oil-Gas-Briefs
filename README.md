@@ -28,7 +28,7 @@ Data is stored in Postgres. Locally, without `DATABASE_URL`, the app runs an emb
 - Subscribers set a password when they request access; the portal no longer lets anyone in by typing an email.
 - Tier gating happens on the server: the public home page shows only the first paragraph of each brief, and full briefs are sent only to active subscribers of a high enough tier.
 - The seed brief now actually appears (the prototype only seeded it when storage threw an error).
-- Admin extras: search/filter subscribers, drafts, unpublish, delete, password reset, and backup download/restore.
+- Admin extras: search/filter subscribers, drafts (editable until published), unpublish, delete, password reset, and backup download/restore.
 
 ## Not done yet
 

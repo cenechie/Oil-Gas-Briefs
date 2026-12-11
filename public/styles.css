@@ -115,3 +115,4 @@ td{padding:9px 8px;border-bottom:1px solid var(--rule);vertical-align:top;}
 .file-btn:hover{color:var(--paper);}
 .file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;}
 .file-btn:focus-within{outline:2px solid var(--gold);outline-offset:2px;}
+.btn-row.tight{margin:0;}

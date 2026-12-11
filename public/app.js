@@ -45,6 +45,7 @@ function briefCard(b, { excerpt = false, admin = false } = {}) {
       <h3 class="brief-title">${esc(b.title)}<span class="tier-flag">${esc(tierName(b.tier))}</span></h3>
       <div class="brief-body${excerpt ? ' excerpt' : ''}">${esc(excerpt ? b.excerpt : b.body)}</div>
       ${admin ? `<div class="brief-actions">
+        ${b.published === false ? `<button class="small-btn" data-action="edit-brief" data-id="${b.id}">Edit</button>` : ''}
         <button class="small-btn" data-action="toggle-brief" data-id="${b.id}" data-published="${b.published ? '1' : '0'}">${b.published ? 'Unpublish' : 'Publish'}</button>
         <button class="small-btn danger" data-action="delete-brief" data-id="${b.id}">Delete</button>
       </div>` : ''}
@@ -163,6 +164,7 @@ async function renderPortal(params) {
 }
 
 let adminFilter = { q: '', status: 'all' };
+let editingBrief = null; // draft currently loaded into the brief form
 
 async function renderAdmin() {
   const { admin } = await api('/api/admin/session');
@@ -232,14 +234,17 @@ async function renderAdmin() {
     </section>
 
     <section class="section">
-      <h2 class="section-head">Publish a Brief</h2>
+      <h2 class="section-head" id="brief-form-head">${editingBrief ? `Edit Draft No. ${String(editingBrief.id).padStart(4, '0')}` : 'Publish a Brief'}</h2>
       <form class="stack wide" id="brief-form">
-        <div><label for="b-title">Title</label><input id="b-title" required name="title"></div>
+        <div><label for="b-title">Title</label><input id="b-title" required name="title" value="${esc(editingBrief?.title ?? '')}"></div>
         <div><label for="b-tier">Minimum tier required to read</label>
-          <select id="b-tier" name="tier">${config.tiers.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></div>
-        <div><label for="b-body">Body</label><textarea id="b-body" required name="body" placeholder="Write the brief… The first paragraph is shown as the public teaser."></textarea></div>
-        <label class="check"><input type="checkbox" name="draft"> Save as unpublished draft</label>
-        <button class="btn" type="submit">Publish brief</button>
+          <select id="b-tier" name="tier">${config.tiers.map(t => `<option value="${t.id}"${editingBrief?.tier === t.id ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
+        <div><label for="b-body">Body</label><textarea id="b-body" required name="body" placeholder="Write the brief… The first paragraph is shown as the public teaser.">${esc(editingBrief?.body ?? '')}</textarea></div>
+        <label class="check"><input type="checkbox" name="draft"${editingBrief ? ' checked' : ''}> ${editingBrief ? 'Keep as unpublished draft' : 'Save as unpublished draft'}</label>
+        <div class="btn-row tight">
+          <button class="btn" type="submit">${editingBrief ? 'Save changes' : 'Publish brief'}</button>
+          ${editingBrief ? '<button class="btn secondary" type="button" id="cancel-edit">Cancel editing</button>' : ''}
+        </div>
       </form>
       <div id="brief-msg" class="notice" role="status"></div>
     </section>
@@ -296,15 +301,22 @@ async function renderAdmin() {
   }); }, 250));
   document.getElementById('f-status').addEventListener('change', e => { adminFilter.status = e.target.value; renderAdmin(); });
 
+  document.getElementById('cancel-edit')?.addEventListener('click', async () => { editingBrief = null; await renderAdmin(); });
+
   const bf = document.getElementById('brief-form');
   bf.addEventListener('submit', e => {
     e.preventDefault();
     withBusy(bf, async () => {
       const f = formData(bf);
       try {
-        await api('/api/admin/briefs', { method: 'POST', body: { title: f.title, tier: f.tier, body: f.body, published: !f.draft } });
+        const payload = { title: f.title, tier: f.tier, body: f.body, published: !f.draft };
+        const wasEditing = !!editingBrief;
+        if (editingBrief) await api(`/api/admin/briefs/${editingBrief.id}`, { method: 'PUT', body: payload });
+        else await api('/api/admin/briefs', { method: 'POST', body: payload });
+        editingBrief = null;
         await renderAdmin();
-        notice(document.getElementById('brief-msg'), 'success', f.draft ? 'Draft saved.' : 'Brief published.');
+        notice(document.getElementById('brief-msg'), 'success',
+          f.draft ? (wasEditing ? 'Draft updated.' : 'Draft saved.') : 'Brief published.');
       } catch (err) { notice(document.getElementById('brief-msg'), 'error', err.message); }
     });
   });
@@ -337,11 +349,20 @@ view.addEventListener('click', async e => {
       if (!confirm(`Reset the password for ${btn.dataset.email}? Their current password will stop working and they will be signed out.`)) { btn.disabled = false; return; }
       const r = await api(`/api/admin/subscribers/${id}/reset-password`, { method: 'POST' });
       prompt(`Temporary password for ${btn.dataset.email}. Copy it and send it to them; it will not be shown again.`, r.temporaryPassword);
+    } else if (action === 'edit-brief') {
+      const d = await api('/api/admin/dashboard');
+      editingBrief = d.briefs.find(b => b.id === Number(id)) || null;
+      await renderAdmin();
+      document.getElementById('brief-form-head')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document.getElementById('b-title')?.focus({ preventScroll: true });
+      return;
     } else if (action === 'toggle-brief') {
       await api(`/api/admin/briefs/${id}`, { method: 'PATCH', body: { published: btn.dataset.published !== '1' } });
+      if (editingBrief?.id === Number(id)) editingBrief = null;
     } else if (action === 'delete-brief') {
       if (!confirm('Delete this brief permanently? This cannot be undone.')) { btn.disabled = false; return; }
       await api(`/api/admin/briefs/${id}`, { method: 'DELETE' });
+      if (editingBrief?.id === Number(id)) editingBrief = null;
     }
     await renderAdmin();
   } catch (err) {
