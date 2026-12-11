@@ -38,7 +38,7 @@ Data is stored in Postgres. Locally, without `DATABASE_URL`, the app runs an emb
 ## Deployment (Railway)
 
 Deployed on Railway as project `ng-oilgas-tax-intelligence`, service `web`:
-https://web-production-65732873.up.railway.app
+https://oilandgashub.up.railway.app
 
 - Data lives in the project's `Postgres` service; `web` gets `DATABASE_URL=${{Postgres.DATABASE_URL}}` over Railway's private network.
 - On first start against an empty Postgres, the app copies any legacy SQLite data from `DATA_DIR/app.db` (the old `app-data` volume at `/data`), keeping IDs, passwords and sessions.
