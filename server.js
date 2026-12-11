@@ -125,11 +125,11 @@ function send(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(json);
 }
-async function readJson(req) {
+async function readJson(req, limit = 1_000_000) {
   let size = 0; const chunks = [];
   for await (const c of req) {
     size += c.length;
-    if (size > 1_000_000) throw new HttpError(413, 'Request too large.');
+    if (size > limit) throw new HttpError(413, 'Request too large.');
     chunks.push(c);
   }
   if (!chunks.length) return {};
@@ -303,7 +303,69 @@ async function api(req, res, url) {
     }
   }
 
+  // ---- Backup & restore ----
+  if (m === 'GET' && pathname === '/api/admin/backup') {
+    const subscribers = await all('SELECT * FROM subscribers ORDER BY id');
+    const briefs = await all('SELECT * FROM briefs ORDER BY id');
+    const stamp = new Date().toISOString();
+    const body = JSON.stringify({ format: BACKUP_FORMAT, version: 1, exportedAt: stamp, subscribers, briefs }, null, 2);
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="tax-intelligence-backup-${stamp.slice(0, 10)}.json"`,
+      'Cache-Control': 'no-store'
+    });
+    return res.end(body);
+  }
+
+  if (m === 'POST' && pathname === '/api/admin/restore') {
+    const b = await readJson(req, 50_000_000);
+    const result = await restoreBackup(b);
+    return send(res, 200, { ok: true, ...result });
+  }
+
   throw new HttpError(404, 'Not found.');
+}
+
+const BACKUP_FORMAT = 'ogti-backup';
+
+// Replaces all subscribers and briefs with the contents of a backup file, in one transaction.
+async function restoreBackup(b) {
+  if (!b || b.format !== BACKUP_FORMAT || b.version !== 1 || !Array.isArray(b.subscribers) || !Array.isArray(b.briefs)) {
+    throw new HttpError(400, 'This is not a Tax Intelligence backup file.');
+  }
+  const bad = msg => { throw new HttpError(400, `Backup file is damaged: ${msg}`); };
+  for (const s of b.subscribers) {
+    if (!Number.isInteger(s.id) || typeof s.email !== 'string' || typeof s.password_hash !== 'string' || !TIER[s.tier] || !['active', 'pending'].includes(s.status)) bad(`subscriber ${s.id ?? '?'}`);
+  }
+  for (const x of b.briefs) {
+    if (!Number.isInteger(x.id) || typeof x.title !== 'string' || typeof x.body !== 'string' || !TIER[x.tier]) bad(`brief ${x.id ?? '?'}`);
+  }
+  await db.withClient(async c => {
+    await c.query('BEGIN');
+    try {
+      await c.query("DELETE FROM sessions WHERE kind = 'subscriber'");
+      await c.query('DELETE FROM subscribers');
+      await c.query('DELETE FROM briefs');
+      for (const s of b.subscribers) {
+        await c.query(`INSERT INTO subscribers (id, name, email, company, tier, status, password_hash, created_at, activated_at)
+                       VALUES ($1,$2,lower($3),$4,$5,$6,$7,$8,$9)`,
+          [s.id, s.name ?? '', s.email, s.company ?? '', s.tier, s.status, s.password_hash, s.created_at ?? new Date(), s.activated_at ?? null]);
+      }
+      for (const x of b.briefs) {
+        await c.query('INSERT INTO briefs (id, title, tier, body, published, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+          [x.id, x.title, x.tier, x.body, x.published !== false, x.created_at ?? new Date()]);
+      }
+      for (const t of ['subscribers', 'briefs']) {
+        await c.query(`SELECT setval(pg_get_serial_sequence('${t}','id'), COALESCE((SELECT MAX(id) FROM ${t}), 0) + 1, false)`);
+      }
+      await c.query('COMMIT');
+    } catch (err) {
+      await c.query('ROLLBACK');
+      if (err.code === '23505') throw new HttpError(400, 'Backup file is damaged: it contains duplicate entries.');
+      throw err;
+    }
+  });
+  return { subscribers: b.subscribers.length, briefs: b.briefs.length };
 }
 
 // ---------- Static files ----------

@@ -111,3 +111,7 @@ td{padding:9px 8px;border-bottom:1px solid var(--rule);vertical-align:top;}
 .footer-note{max-width:960px;width:100%;margin:0 auto;padding:16px 28px 28px;border-top:1px solid var(--rule);font-size:11px;color:#6B6B66;font-family:var(--mono);}
 .muted{color:#666;}
 .row-actions{display:flex;gap:6px;flex-wrap:wrap;}
+.file-btn{position:relative;margin:0;font-family:var(--mono);font-size:12px;letter-spacing:.5px;color:var(--navy);}
+.file-btn:hover{color:var(--paper);}
+.file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;}
+.file-btn:focus-within{outline:2px solid var(--gold);outline-offset:2px;}

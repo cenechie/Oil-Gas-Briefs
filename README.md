@@ -28,7 +28,7 @@ Data is stored in Postgres. Locally, without `DATABASE_URL`, the app runs an emb
 - Subscribers set a password when they request access; the portal no longer lets anyone in by typing an email.
 - Tier gating happens on the server: the public home page shows only the first paragraph of each brief, and full briefs are sent only to active subscribers of a high enough tier.
 - The seed brief now actually appears (the prototype only seeded it when storage threw an error).
-- Admin extras: search/filter subscribers, drafts, unpublish, delete.
+- Admin extras: search/filter subscribers, drafts, unpublish, delete, password reset, and backup download/restore.
 
 ## Not done yet
 
@@ -45,3 +45,7 @@ https://web-production-65732873.up.railway.app
 - Variables: `NODE_ENV=production`, `DATA_DIR=/data`, `PORT=8080`, `DATABASE_URL`, and `ADMIN_PASSWORD` (set in the dashboard).
 - Pushing to `main` on GitHub deploys automatically.
 - Scaling out: once the `app-data` volume is detached, the number of `web` replicas can be raised. Sessions are in Postgres, so users stay signed in across copies; the login-attempt limit is counted per copy.
+
+## Backups
+
+Railway's automatic backups need its Pro plan. Until then, use **Admin → Backup → Download backup** regularly (weekly) and keep the JSON files somewhere safe: they contain subscriber details and password hashes. **Restore from backup** replaces all subscribers and briefs with the file's contents in one transaction; subscribers are signed out, the admin session is kept.

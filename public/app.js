@@ -245,9 +245,48 @@ async function renderAdmin() {
     </section>
 
     <section class="section">
+      <h2 class="section-head">Backup</h2>
+      <div class="prose">
+        <p>Download a copy of every subscriber and brief. Do this regularly (weekly is a good habit) and keep the files somewhere safe, such as a company drive. The file includes subscribers' contact details and scrambled passwords, so treat it as confidential.</p>
+        <p class="muted" id="last-backup"></p>
+      </div>
+      <div class="btn-row">
+        <a class="btn" href="/api/admin/backup" id="backup-download" download>Download backup</a>
+        <label class="btn secondary file-btn">Restore from backup…<input type="file" id="restore-file" accept="application/json,.json"></label>
+      </div>
+      <div id="backup-msg" class="notice" role="status"></div>
+    </section>
+
+    <section class="section">
       <h2 class="section-head">All Briefs (${d.briefs.length})</h2>
       ${d.briefs.length ? d.briefs.map(b => briefCard(b, { admin: true })).join('') : '<div class="empty">No briefs yet.</div>'}
     </section>`;
+
+  const last = localStorage.getItem('ogti-last-backup');
+  document.getElementById('last-backup').textContent = last
+    ? `Last downloaded on this device: ${fmtDate(last)}.`
+    : 'No backup downloaded on this device yet.';
+  document.getElementById('backup-download').addEventListener('click', () => {
+    localStorage.setItem('ogti-last-backup', new Date().toISOString());
+    setTimeout(() => { document.getElementById('last-backup').textContent = `Last downloaded on this device: ${fmtDate(new Date().toISOString())}.`; }, 0);
+  });
+  document.getElementById('restore-file').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const msg = document.getElementById('backup-msg');
+    let data;
+    try { data = JSON.parse(await file.text()); }
+    catch { return notice(msg, 'error', 'That file could not be read as a backup.'); }
+    const n = { s: data?.subscribers?.length ?? '?', b: data?.briefs?.length ?? '?' };
+    const when = data?.exportedAt ? fmtDate(data.exportedAt) : 'an unknown date';
+    if (!confirm(`Restore the backup from ${when}?\n\nThis REPLACES everything now on the site with the backup's ${n.s} subscriber(s) and ${n.b} brief(s). Anything added since that backup will be lost, and subscribers will need to sign in again.\n\nTip: download a fresh backup first.`)) return;
+    try {
+      const r = await api('/api/admin/restore', { method: 'POST', body: data });
+      await renderAdmin();
+      notice(document.getElementById('backup-msg'), 'success', `Restored ${r.subscribers} subscriber(s) and ${r.briefs} brief(s).`);
+    } catch (err) { notice(msg, 'error', err.message); }
+  });
 
   document.getElementById('admin-logout').addEventListener('click', async () => { await api('/api/admin/logout', { method: 'POST' }); route(); });
 
